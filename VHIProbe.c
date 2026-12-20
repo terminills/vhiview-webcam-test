@@ -13,8 +13,9 @@
               -> CLOSE
 
     It is hardware-independent: it exercises whatever VHI driver is named on
-    the command line (default "uvc.library"). Input zero of uvc.library is
-    synthetic; subsequent inputs address supported bound USB cameras.
+    the command line. Without a name it uses the first camera uvc.class has
+    bound (uvc0.vhi .. uvc7.vhi), then the older uvc.library. On a failure it
+    prints the camera's USB facts and the uvc.class and Poseidon logs.
 
     ABI is taken solely from <vhi/vhi.h> (compiler/include/vhi/vhi.h) and the
     existing VHI library vector.
@@ -34,6 +35,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+
+#include "vhikit.h"
 
 /* Mirror the load-bearing result lines to BOTH the shell (printf, for a human
  * at the console) and the debug console (bug, tagged "VHIProbe:", captured in
@@ -56,19 +59,7 @@ static IPTR call_vhi(ULONG method, ULONG submethod, APTR attr,
 
 static const char *vhi_errstr(ULONG err)
 {
-    switch (err)
-    {
-        case 0:                          return "OK";
-        case VHI_ERR_UNKNOWN_METHOD:     return "unknown/unhandled method";
-        case VHI_ERR_COULD_NOT_INIT:     return "device initialization failed";
-        case VHI_ERR_NO_HARDWARE:        return "device not present";
-        case VHI_ERR_NO_INPUT_DATA:      return "no input data";
-        case VHI_ERR_ERR_WHILE_DIG:      return "error while digitizing";
-        case VHI_ERR_OUT_OF_MEMORY:      return "out of memory";
-        case VHI_ERR_INTERNAL_ERROR:     return "internal driver error";
-        case VHI_ERR_UNKNOWN_OPTION:     return "unknown option";
-        default:                         return "?";
-    }
+    return vhikit_error(err);
 }
 
 static const char *vhi_typestr(ULONG type)
@@ -127,7 +118,8 @@ static ULONG frame_checksum(const APTR buf, ULONG len)
 
 int main(int argc, char **argv)
 {
-    const char *drvname  = (argc > 1) ? argv[1] : "uvc.library";
+    char found[32];
+    const char *drvname;
     const char *dumpfile = (argc > 2) ? argv[2] : NULL;
     ULONG err = 0;
     APTR handle = NULL;
@@ -138,23 +130,36 @@ int main(int argc, char **argv)
     ULONG len = 0;
     int rc = 20;
 
+    drvname = vhikit_find_driver(argc > 1 ? argv[1] : NULL, found, sizeof(found));
+    if (!drvname)
+    {
+        vhikit_show_logs("no camera driver");
+        PROBE_LOG("VHIProbe: FAIL (rc=20)\n");
+        return 20;
+    }
     printf("VHIProbe: opening VHI driver \"%s\"...\n", drvname);
     VHIBase = OpenLibrary((CONST_STRPTR)drvname, 0);
     if (!VHIBase)
     {
-        PROBE_LOG("  FAILED: could not open \"%s\" "
-               "(no such VHI driver / not installed).\n", drvname);
+        PROBE_LOG("  FAILED: could not open \"%s\".\n", drvname);
         return 20;
     }
 
     handle = (APTR)vhi_api(VHI_METHOD_OPEN, 0, NULL, &err, NULL);
     if (!handle || err)
     {
-        printf("  OPEN failed: err=%lu (%s), handle=%p\n",
-               (unsigned long)err, vhi_errstr(err), handle);
+        printf("  OPEN failed: VHI error %lu (%s)\n",
+               (unsigned long)err, vhi_errstr(err));
+        vhikit_show_logs("open failed");
         goto out_close_lib;
     }
     printf("  OPEN ok (handle=%p)\n", handle);
+    {
+        struct UVCDeviceInfo device = { .size = sizeof(device) };
+        err = 0;
+        if (vhi_api(VHI_METHOD_GET, VHI_UVC_DEVICEINFO, &device, &err, handle) && !err)
+            vhikit_print_device(&device);
+    }
 
     /* Identity (best-effort). Per the VHI convention (cAMIra reference), string
      * GETs return a STRPTR as the result with attr=NULL — not a caller buffer. */
@@ -197,8 +202,7 @@ int main(int argc, char **argv)
         option.option = VHI_OPT_INPUT;
         option.value = argc > 3 ? strtoul(argv[3], NULL, 10) : 0;
         vhi_api(VHI_METHOD_SET, VHI_OPTIONS, &option, &err, handle);
-        PROBE_LOG("  selected input: %lu%s\n", (unsigned long)option.value,
-                  option.value ? " (camera)" : " (SYNTHETIC)");
+        PROBE_LOG("  selected input: %lu\n", (unsigned long)option.value);
         if (err) {
             PROBE_LOG("  input selection failed: %lu (%s)\n",
                       (unsigned long)err, vhi_errstr(err));
@@ -237,8 +241,15 @@ int main(int argc, char **argv)
                                       VHI_DIGITIZE_PICTURE, &dig, &err, handle);
     if (!img || err)
     {
-        PROBE_LOG("  DIGITIZE failed: err=%lu (%s), img=%p\n",
-               (unsigned long)err, vhi_errstr(err), img);
+        PROBE_LOG("  DIGITIZE failed: VHI error %lu (%s)\n",
+               (unsigned long)err, vhi_errstr(err));
+        {
+            struct UVCDeviceInfo device = { .size = sizeof(device) };
+            ULONG e2 = 0;
+            if (vhi_api(VHI_METHOD_GET, VHI_UVC_DEVICEINFO, &device, &e2, handle) && !e2)
+                vhikit_print_device(&device);
+        }
+        vhikit_show_logs("capture failed");
         goto out_close_drv;
     }
 

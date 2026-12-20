@@ -7,8 +7,10 @@
 
     Usage: vhiview [LIB=name] [WIDTH=n] [HEIGHT=n] [MODE=n] [INTERVAL=n]
                    [FRAMES=n] [LIST] [NOWINDOW]
-    LIB defaults to uvc0.vhi. INTERVAL is in 100 ns units. FRAMES=0 runs
-    until the window is closed or Ctrl-C.
+    LIB defaults to the first camera found (uvc0.vhi .. uvc7.vhi, then
+    uvc.library). INTERVAL is in 100 ns units. FRAMES=0 runs until the window
+    is closed or Ctrl-C. A failed open or capture prints the camera's USB
+    facts and the uvc.class and Poseidon logs.
 */
 
 #include <cybergraphx/cybergraphics.h>
@@ -29,11 +31,13 @@
 
 #include <stdio.h>
 
+#include "vhikit.h"
+
 struct Library *VHIBase;
 struct Device *TimerBase;
 APTR TaskResBase;
 
-static const char version[] __attribute__((used)) = "$VER: vhiview 1.0 (27.11.2026)";
+static const char version[] __attribute__((used)) = "$VER: vhiview 1.1 (20.12.2026)";
 
 #define TEMPLATE "LIB/K,WIDTH/K/N,HEIGHT/K/N,MODE/K/N,INTERVAL/K/N,FRAMES/K/N,LIST/S,NOWINDOW/S"
 enum { ARG_LIB, ARG_WIDTH, ARG_HEIGHT, ARG_MODE, ARG_INTERVAL, ARG_FRAMES, ARG_LIST, ARG_NOWINDOW, ARG_COUNT };
@@ -136,7 +140,8 @@ int main(void)
     struct timerequest *treq = NULL;
     struct Window *win = NULL;
     APTR vh = NULL;
-    const char *lib = "uvc0.vhi";
+    const char *lib;
+    char found[32];
     ULONG frames = 300, got = 0, empty = 0, err;
     double t0 = 0, grab = 0, grabmax = 0, show = 0, cpu0 = 0, scpu0 = 0;
     struct Task *me = FindTask(NULL);
@@ -147,7 +152,11 @@ int main(void)
         PrintFault(IoErr(), "vhiview");
         return RETURN_FAIL;
     }
-    if (args[ARG_LIB]) lib = (const char *)args[ARG_LIB];
+    if (!(lib = vhikit_find_driver((const char *)args[ARG_LIB], found, sizeof(found))))
+    {
+        vhikit_show_logs("no camera driver");
+        goto out;
+    }
     if (args[ARG_FRAMES]) frames = *(LONG *)args[ARG_FRAMES];
 
     tport = CreateMsgPort();
@@ -171,8 +180,15 @@ int main(void)
     err = 0;
     if (!(vh = (APTR)vhi_api(VHI_METHOD_OPEN, 0, NULL, &err, NULL)))
     {
-        printf("%s: open failed, VHI error %lu\n", lib, (unsigned long)err);
+        printf("%s: open failed, VHI error %lu (%s)\n", lib, (unsigned long)err, vhikit_error(err));
+        vhikit_show_logs("open failed");
         goto out;
+    }
+    {
+        struct UVCDeviceInfo device = { .size = sizeof(device) };
+        err = 0;
+        if (vhi_api(VHI_METHOD_GET, VHI_UVC_DEVICEINFO, &device, &err, vh) && !err)
+            vhikit_print_device(&device);
     }
 
     if (args[ARG_LIST])
@@ -188,7 +204,7 @@ int main(void)
         vhi_api(VHI_METHOD_SET, VHI_UVC_INTERVAL, (APTR)(IPTR)*(LONG *)args[ARG_INTERVAL], &err, vh);
     if (err)
     {
-        printf("MODE/INTERVAL refused, VHI error %lu\n", (unsigned long)err);
+        printf("MODE/INTERVAL refused, VHI error %lu (%s)\n", (unsigned long)err, vhikit_error(err));
         goto out;
     }
 
@@ -223,9 +239,15 @@ int main(void)
         t = now_ms() - t;
         if (!img)
         {
-            printf("no picture, VHI error %lu\n", (unsigned long)err);
+            printf("no picture after %.0f ms, VHI error %lu (%s)\n", t, (unsigned long)err, vhikit_error(err));
             if (err == VHI_ERR_NO_HARDWARE || ++empty == 3)
             {
+                struct UVCDeviceInfo device = { .size = sizeof(device) };
+                ULONG e2 = 0;
+
+                if (vhi_api(VHI_METHOD_GET, VHI_UVC_DEVICEINFO, &device, &e2, vh) && !e2)
+                    vhikit_print_device(&device);
+                vhikit_show_logs("capture failed");
                 rc = RETURN_WARN;
                 break;
             }

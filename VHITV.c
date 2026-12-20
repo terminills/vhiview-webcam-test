@@ -3,12 +3,13 @@
 
     VHITV - a small live-view client for Video Hardware Interface drivers.
 
-    The application deliberately knows nothing about USB or UVC transport.
-    It consumes the public VHI contract, so the built-in uvc.library test
-    pattern works now and cameras/HDMI capture inputs start working as soon as
-    their VHI backend returns frames.
+    The picture path knows nothing about USB or UVC transport: it consumes the
+    public VHI contract, so any VHI driver works. Without a driver name it uses
+    the first camera uvc.class has bound (uvc0.vhi .. uvc7.vhi), then the older
+    uvc.library. When captures keep failing it prints the camera's USB facts
+    and the uvc.class and Poseidon logs to the Shell once.
 
-    Usage: VHITV [driver.library] [input]
+    Usage: VHITV [driver] [input]
 
     Keys:  N = next input, P = previous input, Q = quit
 */
@@ -45,8 +46,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vhikit.h"
+
 static const char version[] __attribute__((used)) =
-    "$VER: VHITV 1.2 (26.10.2026)";
+    "$VER: VHITV 1.3 (20.12.2026)";
 
 long __stack = 131072;
 struct IntuitionBase *IntuitionBase = NULL;
@@ -74,7 +77,6 @@ static IPTR call_vhi(ULONG method, ULONG submethod, APTR attr,
 }
 
 #define STATUS_HEIGHT 18
-#define DEFAULT_DRIVER "uvc.library"
 
 /* Only one request is in flight. The worker owns its driver and VHI handle;
  * the UI owns returned frames after ReplyMsg. LoadSeg gives the worker its
@@ -840,7 +842,10 @@ static BOOL process_events(struct App *app)
 
 int main(int argc, char **argv)
 {
-    const char *driver = argc > 1 ? argv[1] : DEFAULT_DRIVER;
+    const char *driver;
+    char found[32];
+    ULONG failures = 0, shown = 0;
+    BOOL reported = FALSE;
     ULONG initial_input = argc > 2 ? strtoul(argv[2], NULL, 0) : 0;
     struct App app;
     struct vhi_size maximum;
@@ -857,6 +862,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "--capture-worker"))
         return capture_worker();
     memset(&app, 0, sizeof(app));
+    if (!(driver = vhikit_find_driver(argc > 1 ? argv[1] : NULL, found, sizeof(found))))
+    {
+        vhikit_show_logs("no camera driver");
+        return RETURN_FAIL;
+    }
     bug("VHITV: entered main, driver=%s input=%lu\n", driver,
         (unsigned long)initial_input);
     IntuitionBase = (struct IntuitionBase *)
@@ -869,16 +879,27 @@ int main(int argc, char **argv)
     AslBase = OpenLibrary("asl.library", 39);
     if (!IntuitionBase || !GfxBase || !CyberGfxBase || !VHIBase || !GadToolsBase || !AslBase)
     {
-        printf("VHITV: could not open required libraries or %s\n", driver);
+        printf("VHITV: cannot open %s\n",
+               !IntuitionBase ? "intuition.library 39" : !GfxBase ? "graphics.library 39" :
+               !CyberGfxBase ? "cybergraphics.library" : !VHIBase ? driver :
+               !GadToolsBase ? "gadtools.library 39" : "asl.library 39");
         goto cleanup;
     }
 
     app.vhi_handle = (APTR)call_vhi(VHI_METHOD_OPEN, 0, NULL, &error, NULL);
     if (!app.vhi_handle || error)
     {
-        printf("VHITV: VHI open failed: %s (%lu)\n", vhi_error(error),
-               (unsigned long)error);
+        printf("VHITV: %s open failed: VHI error %lu (%s)\n", driver,
+               (unsigned long)error, vhikit_error(error));
+        vhikit_show_logs("open failed");
         goto cleanup;
+    }
+    {
+        struct UVCDeviceInfo device = { .size = sizeof(device) };
+        error = 0;
+        if (call_vhi(VHI_METHOD_GET, VHI_UVC_DEVICEINFO, &device, &error, app.vhi_handle) && !error)
+            vhikit_print_device(&device);
+        error = 0;
     }
 
     memset(&maximum, 0, sizeof(maximum));
@@ -961,11 +982,30 @@ int main(int argc, char **argv)
                 request.height == app.requested_height &&
                 request.interval == app.requested_interval && request.mode == app.requested_mode) {
                 if (request.image && !request.error) {
+                    if (!shown++)
+                        printf("VHITV: first picture %lux%lu from %s\n",
+                               (unsigned long)request.image->width,
+                               (unsigned long)request.image->height, driver);
+                    failures = 0;
                     render_frame(&app, request.image);
                     free_frame(app.last_frame);
                     app.last_frame = request.image;
                     request.image = NULL;
-                } else set_status(&app, vhi_error(request.error));
+                } else {
+                    set_status(&app, vhi_error(request.error));
+                    if (++failures == 3 && !reported) {
+                        struct UVCDeviceInfo device = { .size = sizeof(device) };
+                        ULONG e2 = 0;
+                        reported = TRUE;
+                        printf("VHITV: 3 captures in a row failed: VHI error %lu (%s)\n",
+                               (unsigned long)request.error, vhikit_error(request.error));
+                        if (call_vhi(VHI_METHOD_GET, VHI_UVC_DEVICEINFO, &device, &e2,
+                                     app.vhi_handle) && !e2)
+                            vhikit_print_device(&device);
+                        vhikit_show_logs("capture failed");
+                        printf("VHITV: keeps trying; this report is printed once.\n");
+                    }
+                }
             }
             free_frame(request.image); request.image = NULL;
             draw_device_log(&app);
